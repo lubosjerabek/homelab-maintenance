@@ -1,0 +1,91 @@
+---
+name: homelab-maintenance
+description: >-
+  Use this skill when the user asks to inspect, check for updates, plan
+  maintenance, or safely update their homelab across Proxmox VE, Home Assistant,
+  AdGuard Home, QNAP NAS, LXC containers, or network gear.
+---
+
+# Homelab Maintenance Orchestrator
+
+Unified, modular, human-in-the-loop maintenance workflow for your entire
+homelab.
+
+## Core Principles
+
+1. **Read-Only Dashboard First:** Always start by running `homelab.py check`
+   to collect live health, disk/RAID status, versions, and pending updates
+   across all configured targets before proposing any change.
+2. **Human-in-the-Loop Approval Gates:**
+   - **NEVER** apply upgrades, trigger reboots, stop services/guests, or purge
+     packages/kernels without explicit user approval in the current session.
+   - If invoked from a scheduled/background automation (`/automation`), stop
+     after generating the dashboard report — never mutate unattended.
+3. **Dependency-Aware Ordering:**
+   Follow the computed dependency order when planning a multi-system
+   maintenance window:
+   1. **Verify storage & backups first** (e.g., QNAP / PVE storage health).
+   2. **Take pre-flight backups** (HA backup, AdGuard config backup, PVE
+      `vzdump` snapshots).
+   3. **Update leaf workloads** (HA add-ons/Core/OS, non-critical LXCs like
+      Jenkins/LibreNMS).
+   4. **Update DNS (`adguard`)** with an immediate DNS smoke test (`dig` /
+      resolver check) before moving on.
+   5. **Update hypervisor (`pve`) and NAS (`qnap`)** one at a time, rebooting
+      only when explicitly approved and verifying all hosted guests and
+      dependents recover cleanly.
+   6. **Update network gear (router/switches/APs) last**, only with explicit
+      warning that LAN/WAN connectivity will briefly drop.
+4. **Never Leak Secrets:** Load tokens only from gitignored `.env` inside
+   scripts; never print raw tokens in chat or commit `inventory.toml` / `.env`.
+
+---
+
+## Phase 1: Run Unified Health & Update Dashboard
+
+Run the orchestrator script (note: outbound LAN SSH/HTTP requires running
+outside a network-restricted sandbox):
+
+```bash
+python3 "$HOME/.gemini/config/plugins/homelab-maintenance/scripts/homelab.py" check --check-updates
+```
+
+Useful flags:
+- `--target <id>` — check a single target (e.g., `--target pve-main` or
+  `--target adguard`).
+- `--type <type>` — check all targets of one type (e.g., `--type pve_lxc`).
+- `--format markdown|json` — output human-readable dashboard (default
+  `markdown`) or machine-readable `json`.
+- Omit `--check-updates` for a fast purely read-only health check without
+  running `apt-get update`.
+
+If `inventory.toml` does not exist yet, tell the user to copy
+`inventory.example.toml` to `inventory.toml` and fill in their hosts.
+
+---
+
+## Phase 2: Review Dashboard & Propose Maintenance Plan
+
+Present the dashboard clearly to the user, highlighting:
+- **Actionable updates** (grouped in safe dependency order)
+- **Warnings / health alerts** (high disk usage, degraded RAID/SMART, failed
+  services, pending reboots)
+- **Unconfigured targets** (brief setup instructions only if relevant)
+- **Impact notice** (which guests/DNS/network links will briefly drop if
+  rebooted)
+
+Ask the user which targets they want to back up and update in this window.
+
+---
+
+## Phase 3: Delegate to System-Specific Skills (Only After Approval)
+
+Before executing any mutation on a specific system, read and follow its
+dedicated skill runbook:
+- **Proxmox VE:** [proxmox-ve/SKILL.md](../proxmox-ve/SKILL.md)
+- **Home Assistant:** [home-assistant/SKILL.md](../home-assistant/SKILL.md)
+- **AdGuard Home:** [adguard-home/SKILL.md](../adguard-home/SKILL.md)
+- **QNAP NAS:** [qnap-nas/SKILL.md](../qnap-nas/SKILL.md)
+
+After any update or reboot, re-run `homelab.py check` (without
+`--check-updates`) to confirm every target and dependent service is healthy.

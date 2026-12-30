@@ -1,0 +1,16 @@
+{
+  "name": "homelab-maintenance",
+  "displayName": "Homelab Maintenance",
+  "version": "1.0.0",
+  "author": {
+    "name": "lubosjerabek",
+    "url": "https://github.com/lubosjerabek"
+  },
+  "repository": "https://github.com/lubosjerabek/homelab-maintenance",
+  "description": "Modular, human-in-the-loop homelab maintenance suite for Proxmox VE, Home Assistant, AdGuard Home, QNAP NAS, LXC containers, and network gear.",
+  "suggestedPrompts": [
+    "Run a full read-only health and update check across my homelab",
+    "Plan a safe dependency-ordered maintenance window for pending updates",
+    "Check Proxmox VE, AdGuard Home, Home Assistant, and QNAP status"
+  ]
+}

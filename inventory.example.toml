@@ -1,0 +1,95 @@
+# Homelab Inventory Template
+# Copy this file to inventory.toml (gitignored) and fill in your real hosts.
+#
+# Every [[targets]] entry is dispatched dynamically to scripts/adapters/<type>.py.
+# Adding a new device type only requires dropping a new <type>.py file into scripts/adapters/.
+
+[settings]
+ssh_timeout_seconds = 10
+http_timeout_seconds = 10
+default_backup_storage = "local"
+
+# --- Hypervisor ---
+[[targets]]
+id = "pve-main"
+name = "Proxmox VE"
+type = "pve"
+enabled = true
+ssh_target = "root@192.0.2.10"
+backup_storage = "local"
+provides = ["hypervisor"]
+notes = "Single standalone PVE node (pve-no-subscription)"
+
+# --- DNS (hosted as LXC on Proxmox) ---
+[[targets]]
+id = "adguard"
+name = "AdGuard Home"
+type = "adguard"
+enabled = true
+hosted_on = "pve-main"
+vmid = 101
+dns_ip = "192.0.2.11"
+# Optional: if AdGuard runs on a standalone host instead of PVE LXC, set ssh_target = "root@192.0.2.11"
+provides = ["dns"]
+depends_on = ["pve-main"]
+notes = "LAN DNS resolver; keep running during PVE package downloads"
+
+# --- Home Automation (hosted as VM on Proxmox) ---
+[[targets]]
+id = "haos"
+name = "Home Assistant OS"
+type = "homeassistant"
+enabled = true
+hosted_on = "pve-main"
+vmid = 100
+url = "http://192.0.2.12:8123"
+token_env = "HA_TOKEN"
+# Optional SSH add-on target for CLI backups/updates:
+# ssh_target = "root@192.0.2.12"
+# ssh_port = 22
+provides = ["home-automation"]
+depends_on = ["pve-main", "adguard"]
+
+# --- NAS / Storage ---
+[[targets]]
+id = "qnap-nas"
+name = "QNAP NAS"
+type = "qnap"
+enabled = true
+ssh_target = "admin@192.0.2.20"
+ssh_port = 22
+provides = ["storage"]
+notes = "QTS / QuTS hero NAS"
+
+# --- Other Proxmox LXCs ---
+[[targets]]
+id = "jenkins"
+name = "Jenkins LXC"
+type = "pve_lxc"
+enabled = true
+hosted_on = "pve-main"
+vmid = 102
+depends_on = ["pve-main"]
+
+[[targets]]
+id = "librenms"
+name = "LibreNMS LXC"
+type = "pve_lxc"
+enabled = true
+hosted_on = "pve-main"
+vmid = 103
+depends_on = ["pve-main"]
+
+# --- Network Gear (pluggable strategy: openwrt_ssh | mikrotik_ssh | unifi_api | tcp_http) ---
+[[targets]]
+id = "router-main"
+name = "Main Router"
+type = "network"
+enabled = true
+driver = "tcp_http"
+host = "192.0.2.1"
+# Examples for specific gear:
+# driver = "openwrt_ssh", ssh_target = "root@192.0.2.1"
+# driver = "mikrotik_ssh", ssh_target = "admin@192.0.2.1"
+# driver = "unifi_api", url = "https://192.0.2.1", token_env = "UNIFI_API_KEY"
+provides = ["gateway", "lan"]

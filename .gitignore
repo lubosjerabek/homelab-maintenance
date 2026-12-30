@@ -1,0 +1,9 @@
+# Private local inventory and secrets (never commit!)
+inventory.toml
+.env
+*.local.toml
+
+# Python & OS noise
+__pycache__/
+*.py[cod]
+.DS_Store
