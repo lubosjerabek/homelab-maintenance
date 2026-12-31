@@ -5,6 +5,62 @@ from typing import Any
 
 from .base import AdapterContext, CheckResult, is_placeholder, parse_sections, run_ssh
 
+# QNAP QTS reserves 32 or 64 slots on internal system RAID1 mirrors (md9, md13),
+# so entries like "[64/2] [UU____...]" are completely normal on 2-bay/4-bay NAS units.
+QNAP_RESERVED_SLOT_ARRAYS = {"md9", "md13"}
+
+
+def _parse_mdstat(mdstat: str) -> tuple[list[str], list[str]]:
+    """Return (healthy_arrays, warnings) parsed from Linux /proc/mdstat."""
+    healthy: list[str] = []
+    warnings: list[str] = []
+    current_md: str | None = None
+    blocks: dict[str, list[str]] = {}
+
+    for raw_line in mdstat.splitlines():
+        m = re.match(r"^(md\d+)\s*:\s*(.*)$", raw_line)
+        if m:
+            current_md = m.group(1)
+            blocks[current_md] = [m.group(2)]
+        elif current_md is not None:
+            if raw_line.strip():
+                blocks[current_md].append(raw_line.strip())
+            else:
+                current_md = None
+
+    for md_name, lines in blocks.items():
+        combined = "\n".join(lines)
+        if "(F)" in combined:
+            warnings.append(f"HARD STOP: Failed disk (F) detected in RAID array {md_name}!")
+            continue
+        if re.search(r"(recovery|resync|reshape)\s*=", combined):
+            warnings.append(f"RAID array {md_name} is currently rebuilding/resyncing — defer firmware updates")
+
+        slot_match = re.search(r"\[(\d+)/(\d+)\]\s+\[([U_]+)\]", combined)
+        if not slot_match:
+            healthy.append(md_name)
+            continue
+
+        total_slots = int(slot_match.group(1))
+        active_slots = int(slot_match.group(2))
+        state_bits = slot_match.group(3)
+
+        if md_name in QNAP_RESERVED_SLOT_ARRAYS and total_slots >= 32:
+            if active_slots == 0:
+                warnings.append(f"HARD STOP: QNAP system array {md_name} has 0 active disks!")
+            else:
+                healthy.append(md_name)
+            continue
+
+        if active_slots < total_slots or "_" in state_bits:
+            warnings.append(
+                f"HARD STOP: Degraded RAID array {md_name} ([{total_slots}/{active_slots}] [{state_bits}])!"
+            )
+        else:
+            healthy.append(md_name)
+
+    return healthy, warnings
+
 
 def check(
     target: dict[str, Any],
@@ -43,7 +99,7 @@ echo "=== UPTIME ==="
 uptime 2>/dev/null || true
 
 echo "=== DISK ==="
-df -h 2>/dev/null | grep -E '^(Filesystem|/dev/|zpool|tank|/share/)' | awk '!seen[$0]++' || df -h
+df -Ph 2>/dev/null || df -h 2>/dev/null
 
 echo "=== RAID_MDSTAT ==="
 cat /proc/mdstat 2>/dev/null || true
@@ -93,37 +149,55 @@ fi
         ver_parts.append(model)
     if version:
         ver_parts.append(f"QTS {version}" + (f" ({build})" if build else ""))
-    current_version = " / ".join(ver_parts) if ver_parts else (info_text.splitlines()[0] if info_text else "QNAP")
+    current_version = (
+        " / ".join(ver_parts)
+        if ver_parts
+        else (info_text.splitlines()[0] if info_text else "QNAP")
+    )
 
     warnings: list[str] = []
     notes: list[str] = []
 
-    # Volume usage (focus on data shares / ZFS / CACHEDEV)
+    # Volume usage (POSIX df -Ph avoids line wrapping on /dev/mapper/cachedev*)
     disk_parts: list[str] = []
+    seen_labels: set[str] = set()
     for line in sec.get("DISK", "").splitlines():
         cols = line.split()
-        if len(cols) >= 6 and cols[0] != "Filesystem":
+        if len(cols) >= 6 and cols[0] not in ("Filesystem", "tmpfs", "none", "devtmpfs", "cgroup_root"):
             mount = cols[5]
             if any(
                 mount.startswith(p)
-                for p in ("/share/CACHEDEV", "/share/MD", "/share/ZFS", "/share/CE_CACHEDEV")
+                for p in (
+                    "/share/CACHEDEV",
+                    "/share/MD",
+                    "/share/ZFS",
+                    "/share/CE_CACHEDEV",
+                    "/share/external/",
+                )
             ):
+                if "/." in mount or "/Container/" in mount:
+                    continue
                 pct_str = cols[4]
                 avail = cols[3]
-                disk_parts.append(f"{mount.split('/')[-1]} {pct_str} ({avail} free)")
+                label = mount.split("/")[-1].replace("_DATA", "")
+                if label in seen_labels:
+                    continue
+                seen_labels.add(label)
+                disk_parts.append(f"{label} {pct_str} ({avail} free)")
                 try:
                     if int(pct_str.rstrip("%")) >= 85:
                         warnings.append(f"High NAS volume usage on {mount}: {pct_str} ({avail} free)")
                 except ValueError:
                     pass
-    disk_health = ", ".join(disk_parts) if disk_parts else "Volumes checked (see details)"
+    disk_health = ", ".join(disk_parts) if disk_parts else "-"
 
-    # Check mdstat for degraded arrays or active rebuilds
+    # Check mdstat (properly handling QNAP's 32/64-slot internal md9/md13 arrays)
     mdstat = sec.get("RAID_MDSTAT", "")
-    if re.search(r"\[[U_]*_[U_]*\]", mdstat):
-        warnings.append("HARD STOP: Degraded MD RAID array detected in /proc/mdstat!")
-    if re.search(r"(recovery|resync|reshape)\s*=", mdstat):
-        warnings.append("RAID array is currently rebuilding/resyncing — defer firmware updates")
+    if mdstat:
+        healthy_mds, md_warnings = _parse_mdstat(mdstat)
+        warnings.extend(md_warnings)
+        if healthy_mds and not md_warnings:
+            notes.append(f"RAID healthy ({len(healthy_mds)} MD array(s): {', '.join(healthy_mds)})")
 
     # Check QuTS hero ZFS pools
     zpool_text = sec.get("ZPOOL", "").strip()
@@ -145,7 +219,7 @@ fi
         status=status,
         current_version=current_version,
         available_updates=None,
-        update_summary="Manual / QTS App Center check (health verified)",
+        update_summary="Health verified (check QTS UI for FW/QPKG updates)",
         disk_health=disk_health,
         notes=notes,
         warnings=warnings,
