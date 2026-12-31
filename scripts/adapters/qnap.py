@@ -3,7 +3,15 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .base import AdapterContext, CheckResult, is_placeholder, parse_sections, run_ssh
+from .base import (
+    AdapterContext,
+    CheckResult,
+    UpgradeResult,
+    get_reboot_policy,
+    is_placeholder,
+    parse_sections,
+    run_ssh,
+)
 
 # QNAP QTS reserves 32 or 64 slots on internal system RAID1 mirrors (md9, md13),
 # so entries like "[64/2] [UU____...]" are completely normal on 2-bay/4-bay NAS units.
@@ -223,4 +231,44 @@ fi
         disk_health=disk_health,
         notes=notes,
         warnings=warnings,
+    )
+
+
+def upgrade(
+    target: dict[str, Any],
+    ctx: AdapterContext,
+    *,
+    apply: bool = False,
+    skip_backup: bool = False,
+    approve_reboot: bool = False,
+    entities: list[str] | None = None,
+) -> UpgradeResult:
+    """Run QNAP storage/RAID pre-flight verification; firmware updates remain manual via QTS UI."""
+    del skip_backup, approve_reboot, entities
+    tid = target["id"]
+    name = target.get("name", tid)
+    policy = get_reboot_policy(target)
+    cur = check(target, ctx, check_updates=False)
+
+    if cur.status in ("unconfigured", "unreachable", "error"):
+        return UpgradeResult(
+            id=tid, name=name, type="qnap", mode="dry_run" if not apply else "applied",
+            status=cur.status if cur.status == "unconfigured" else "error",
+            reboot_policy=policy, warnings=cur.warnings, notes=cur.notes,
+        )
+
+    if cur.warnings:
+        return UpgradeResult(
+            id=tid, name=name, type="qnap", mode="dry_run" if not apply else "applied",
+            status="blocked", reboot_policy=policy,
+            upgraded_summary="Blocked by storage/RAID warning",
+            warnings=cur.warnings, notes=cur.notes,
+        )
+
+    return UpgradeResult(
+        id=tid, name=name, type="qnap", mode="dry_run" if not apply else "applied",
+        status="manual_required", reboot_policy=policy,
+        upgraded_summary="Pre-flight RAID/volume health OK — apply QTS firmware/QPKGs via QTS UI",
+        smoke_test=f"OK ({cur.current_version})",
+        notes=cur.notes + [f"Configured reboot_policy='{policy}' (QTS firmware upgrades always reboot the NAS)."],
     )

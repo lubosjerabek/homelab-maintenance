@@ -3,7 +3,19 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .base import AdapterContext, CheckResult, is_placeholder, parse_sections, run_ssh
+from .base import (
+    AdapterContext,
+    CheckResult,
+    UpgradeResult,
+    detect_reboot_needed,
+    get_reboot_policy,
+    is_placeholder,
+    parse_apt_inst_packages,
+    parse_sections,
+    resolve_reboot_decision,
+    run_ssh,
+    wait_for_ssh,
+)
 
 CRITICAL_PVE_PACKAGES = {
     "proxmox-ve",
@@ -216,4 +228,201 @@ apt-get -s dist-upgrade 2>&1 || true
         disk_health=disk_health,
         notes=notes,
         warnings=warnings,
+    )
+
+
+def upgrade(
+    target: dict[str, Any],
+    ctx: AdapterContext,
+    *,
+    apply: bool = False,
+    skip_backup: bool = False,
+    approve_reboot: bool = False,
+    entities: list[str] | None = None,
+) -> UpgradeResult:
+    del entities
+    tid = target["id"]
+    name = target.get("name", tid)
+    policy = get_reboot_policy(target)
+    ssh_target = target.get("ssh_target")
+    ssh_port = int(target.get("ssh_port", 22))
+    backup_storage = ctx.resolve_backup_storage(target)
+    do_backup = bool(target.get("backup_before_upgrade", True)) and not skip_backup
+
+    if is_placeholder(ssh_target):
+        return UpgradeResult(
+            id=tid, name=name, type="pve", mode="dry_run" if not apply else "applied",
+            status="unconfigured", reboot_policy=policy,
+            notes=["Set ssh_target in inventory.toml first."],
+        )
+
+    preflight_script = r'''
+echo "=== GUESTS ==="
+qm list 2>/dev/null | awk 'NR>1 && $3=="running" {print $1}'
+pct list 2>/dev/null | awk 'NR>1 && $2=="running" {print $1}'
+echo "=== REBOOT_FILE ==="
+[ -f /var/run/reboot-required ] && echo YES || echo NO
+echo "=== APT_SIM ==="
+apt-get update -qq 2>&1 || true
+apt-get -s dist-upgrade 2>&1 || true
+'''
+    rc, stdout, stderr = run_ssh(ssh_target, preflight_script, port=ssh_port, timeout=ctx.ssh_timeout)
+    if rc != 0:
+        return UpgradeResult(
+            id=tid, name=name, type="pve", mode="dry_run" if not apply else "applied",
+            status="error", reboot_policy=policy,
+            warnings=[(stderr or stdout).strip() or f"SSH failed (rc={rc})"],
+        )
+
+    sec = parse_sections(stdout)
+    apt_sim = sec.get("APT_SIM", "")
+    running_vmids = [x.strip() for x in sec.get("GUESTS", "").splitlines() if x.strip().isdigit()]
+    reboot_file_before = sec.get("REBOOT_FILE", "").strip() == "YES"
+
+    summary_match = re.search(
+        r"(\d+)\s+upgraded,\s+(\d+)\s+newly installed,\s+(\d+)\s+to remove",
+        apt_sim,
+    )
+    if not summary_match:
+        return UpgradeResult(
+            id=tid, name=name, type="pve", mode="dry_run" if not apply else "applied",
+            status="error", reboot_policy=policy,
+            warnings=["Could not parse apt-get -s dist-upgrade output."],
+        )
+
+    upgraded = int(summary_match.group(1))
+    newly_installed = int(summary_match.group(2))
+    to_remove = int(summary_match.group(3))
+    inst_pkgs = parse_apt_inst_packages(apt_sim)
+    removed_pkgs = re.findall(r"^Remv\s+([^\s]+)", apt_sim, re.MULTILINE)
+    risky = sorted(set(removed_pkgs) & CRITICAL_PVE_PACKAGES)
+
+    if risky:
+        return UpgradeResult(
+            id=tid, name=name, type="pve", mode="dry_run" if not apply else "applied",
+            status="blocked", reboot_policy=policy,
+            upgraded_summary=f"{upgraded} upg, {newly_installed} new, {to_remove} rem",
+            warnings=[f"HARD STOP: core PVE package removal proposed: {', '.join(risky)}"],
+        )
+
+    reboot_needed, reboot_reasons = detect_reboot_needed(
+        upgraded_packages=inst_pkgs,
+        reboot_required_file=reboot_file_before,
+    )
+    has_changes = (upgraded + newly_installed + to_remove) > 0
+
+    if not has_changes and not reboot_needed:
+        return UpgradeResult(
+            id=tid, name=name, type="pve", mode="dry_run" if not apply else "applied",
+            status="up_to_date", reboot_policy=policy,
+            upgraded_summary="Up to date (0 packages)",
+            smoke_test="Not needed",
+        )
+
+    planned_decision = resolve_reboot_decision(
+        policy=policy,
+        reboot_needed=reboot_needed,
+        changes_applied=has_changes,
+        approve_reboot=approve_reboot,
+    )
+
+    if not apply:
+        notes = []
+        if do_backup and running_vmids:
+            notes.append(f"Would snapshot running guests ({', '.join(running_vmids)}) to '{backup_storage}'")
+        if reboot_reasons:
+            notes.append("Reboot triggers: " + "; ".join(reboot_reasons))
+        notes.append(f"Under reboot_policy='{policy}': {planned_decision}")
+        return UpgradeResult(
+            id=tid, name=name, type="pve", mode="dry_run", status="dry_run",
+            reboot_policy=policy, reboot_needed=reboot_needed, reboot_reasons=reboot_reasons,
+            reboot_action=f"planned:{planned_decision}",
+            upgraded_summary=f"{upgraded} upg, {newly_installed} new, {to_remove} rem",
+            notes=notes,
+        )
+
+    backup_desc: str | None = None
+    notes: list[str] = []
+    warnings: list[str] = []
+
+    if do_backup and running_vmids and has_changes:
+        b_cmd = f"vzdump {' '.join(running_vmids)} --storage {backup_storage} --compress zstd --mode snapshot"
+        b_rc, b_out, b_err = run_ssh(ssh_target, b_cmd, port=ssh_port, timeout=ctx.ssh_timeout, cmd_timeout=600)
+        if b_rc != 0:
+            return UpgradeResult(
+                id=tid, name=name, type="pve", mode="applied", status="error",
+                reboot_policy=policy,
+                warnings=[f"Pre-upgrade vzdump failed (rc={b_rc}): {(b_err or b_out).strip()[-300:]}"],
+            )
+        backup_desc = f"vzdump ({', '.join(running_vmids)}) -> {backup_storage}"
+        notes.append(f"Pre-upgrade backup succeeded: {backup_desc}")
+
+    if has_changes:
+        upg_cmd = (
+            'DEBIAN_FRONTEND=noninteractive apt-get '
+            '-o Dpkg::Options::="--force-confdef" '
+            '-o Dpkg::Options::="--force-confold" '
+            '-y dist-upgrade'
+        )
+        u_rc, u_out, u_err = run_ssh(ssh_target, upg_cmd, port=ssh_port, timeout=ctx.ssh_timeout, cmd_timeout=900)
+        if u_rc != 0:
+            return UpgradeResult(
+                id=tid, name=name, type="pve", mode="applied", status="error",
+                reboot_policy=policy, backup_taken=backup_desc,
+                warnings=[f"apt-get dist-upgrade failed (rc={u_rc}): {(u_err or u_out).strip()[-400:]}"],
+                notes=notes,
+            )
+
+    # Re-evaluate reboot requirement post-upgrade
+    post_rc, post_out, _ = run_ssh(
+        ssh_target,
+        'echo "=== REBOOT ==="; [ -f /var/run/reboot-required ] && echo YES || echo NO; '
+        'echo "=== NR ==="; command -v needrestart >/dev/null 2>&1 && needrestart -b 2>/dev/null || true',
+        port=ssh_port, timeout=ctx.ssh_timeout,
+    )
+    post_sec = parse_sections(post_out) if post_rc == 0 else {}
+    reboot_needed, reboot_reasons = detect_reboot_needed(
+        upgraded_packages=inst_pkgs,
+        reboot_required_file=(post_sec.get("REBOOT", "").strip() == "YES"),
+        needrestart_output=post_sec.get("NR", ""),
+    )
+
+    decision = resolve_reboot_decision(
+        policy=policy,
+        reboot_needed=reboot_needed,
+        changes_applied=has_changes,
+        approve_reboot=approve_reboot,
+    )
+
+    final_status = "ok"
+    reboot_action = decision
+    if decision == "reboot":
+        run_ssh(ssh_target, 'nohup sh -c "sleep 2 && reboot" >/dev/null 2>&1 &', port=ssh_port, timeout=ctx.ssh_timeout)
+        back_up = wait_for_ssh(ssh_target, port=ssh_port, initial_delay=25, max_wait=210, poll_interval=5)
+        if not back_up:
+            return UpgradeResult(
+                id=tid, name=name, type="pve", mode="applied", status="error",
+                reboot_policy=policy, reboot_needed=reboot_needed, reboot_reasons=reboot_reasons,
+                reboot_action="rebooted", backup_taken=backup_desc,
+                upgraded_summary=f"{upgraded} upg, {newly_installed} new, {to_remove} rem",
+                smoke_test="FAILED: host did not return over SSH within timeout",
+                warnings=["Host did not come back over SSH within 210s after reboot"],
+                notes=notes,
+            )
+        reboot_action = "rebooted"
+        notes.append("Host rebooted and returned online over SSH")
+    elif decision == "approval_required":
+        final_status = "approval_required"
+        notes.append("Reboot required under reboot_policy='ask'. Re-run with --apply --approve-reboot to reboot.")
+
+    post_check = check(target, ctx, check_updates=False)
+    smoke_summary = f"{post_check.status.upper()} ({post_check.current_version})"
+    warnings.extend(post_check.warnings)
+
+    return UpgradeResult(
+        id=tid, name=name, type="pve", mode="applied", status=final_status,
+        reboot_policy=policy, reboot_needed=reboot_needed, reboot_reasons=reboot_reasons,
+        reboot_action=reboot_action, backup_taken=backup_desc,
+        upgraded_summary=f"{upgraded} upg, {newly_installed} new, {to_remove} rem" if has_changes else "Reboot only",
+        smoke_test=smoke_summary, notes=notes, warnings=warnings,
     )

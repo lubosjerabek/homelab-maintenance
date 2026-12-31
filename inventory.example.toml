@@ -3,6 +3,12 @@
 #
 # Every [[targets]] entry is dispatched dynamically to scripts/adapters/<type>.py.
 # Adding a new device type only requires dropping a new <type>.py file into scripts/adapters/.
+#
+# Per-target reboot_policy options (default: "ask"):
+#   - "ask"       : Detect if reboot is needed; pause and require --approve-reboot (recommended for critical infra)
+#   - "if_needed" : Automatically reboot ONLY when kernel/systemd/dbus/libc6 or /var/run/reboot-required flags it
+#   - "always"    : Always reboot after an upgrade applies changes
+#   - "never"     : Upgrade only; never reboot automatically
 
 [settings]
 ssh_timeout_seconds = 10
@@ -17,6 +23,8 @@ type = "pve"
 enabled = true
 ssh_target = "root@192.0.2.10"
 backup_storage = "local"
+backup_before_upgrade = true
+reboot_policy = "ask"
 provides = ["hypervisor"]
 notes = "Single standalone PVE node (pve-no-subscription)"
 
@@ -29,6 +37,8 @@ enabled = true
 hosted_on = "pve-main"
 vmid = 101
 dns_ip = "192.0.2.11"
+backup_before_upgrade = true
+reboot_policy = "ask"
 # Optional: if AdGuard runs on a standalone host instead of PVE LXC, set ssh_target = "root@192.0.2.11"
 provides = ["dns"]
 depends_on = ["pve-main"]
@@ -44,9 +54,9 @@ hosted_on = "pve-main"
 vmid = 100
 url = "http://192.0.2.12:8123"
 token_env = "HA_TOKEN"
-# Optional SSH add-on target for CLI backups/updates:
-# ssh_target = "root@192.0.2.12"
-# ssh_port = 22
+backup_before_upgrade = true
+reboot_policy = "ask"
+# Optional: set insecure_tls = true for local self-signed / split-DNS certs
 provides = ["home-automation"]
 depends_on = ["pve-main", "adguard"]
 
@@ -58,6 +68,7 @@ type = "qnap"
 enabled = true
 ssh_target = "admin@192.0.2.20"
 ssh_port = 22
+reboot_policy = "ask"
 provides = ["storage"]
 notes = "QTS / QuTS hero NAS"
 
@@ -69,6 +80,8 @@ type = "pve_lxc"
 enabled = true
 hosted_on = "pve-main"
 vmid = 102
+backup_before_upgrade = true
+reboot_policy = "if_needed"
 depends_on = ["pve-main"]
 
 [[targets]]
@@ -78,6 +91,8 @@ type = "pve_lxc"
 enabled = true
 hosted_on = "pve-main"
 vmid = 103
+backup_before_upgrade = true
+reboot_policy = "if_needed"
 depends_on = ["pve-main"]
 
 # --- Network Gear (pluggable strategy: openwrt_ssh | mikrotik_ssh | unifi_api | tcp_http) ---
@@ -88,8 +103,5 @@ type = "network"
 enabled = true
 driver = "tcp_http"
 host = "192.0.2.1"
-# Examples for specific gear:
-# driver = "openwrt_ssh", ssh_target = "root@192.0.2.1"
-# driver = "mikrotik_ssh", ssh_target = "admin@192.0.2.1"
-# driver = "unifi_api", url = "https://192.0.2.1", token_env = "UNIFI_API_KEY"
+reboot_policy = "ask"
 provides = ["gateway", "lan"]

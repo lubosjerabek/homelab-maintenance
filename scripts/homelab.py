@@ -2,7 +2,8 @@
 """Modular Homelab Maintenance CLI.
 
 Reads inventory.toml + optional .env, auto-discovers adapters in scripts/adapters/,
-runs read-only health/update checks, and computes dependency-safe maintenance plans.
+runs read-only health/update checks, plans dependency-safe maintenance, and
+executes deterministic policy-driven upgrades (dry-run by default).
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from adapters.base import AdapterContext, CheckResult  # noqa: E402
+from adapters.base import AdapterContext, CheckResult, UpgradeResult, get_reboot_policy  # noqa: E402
 
 STATUS_BADGE = {
     "ok": "OK",
@@ -32,16 +33,11 @@ STATUS_BADGE = {
     "unreachable": "DOWN",
     "unconfigured": "SETUP",
     "stopped": "STOPPED",
-}
-
-ROLE_PRIORITY = {
-    "storage": 10,       # Verify/health-check storage first (update carefully)
-    "home-automation": 20,
-    "app": 25,
-    "dns": 40,           # Update DNS with immediate smoke test before hypervisor
-    "hypervisor": 60,    # Reboot hypervisor after leaf workloads are updated & backed up
-    "gateway": 80,       # Network gear last
-    "lan": 80,
+    "dry_run": "DRY-RUN",
+    "up_to_date": "UP-TO-DATE",
+    "approval_required": "NEEDS-REBOOT-OK",
+    "blocked": "BLOCKED",
+    "manual_required": "MANUAL",
 }
 
 
@@ -115,6 +111,51 @@ def run_target_check(
         )
 
 
+def run_target_upgrade(
+    target: dict[str, Any],
+    ctx: AdapterContext,
+    *,
+    apply: bool,
+    skip_backup: bool,
+    approve_reboot: bool,
+    entities: list[str] | None,
+) -> UpgradeResult:
+    adapter_type = str(target.get("type", "")).strip()
+    tid = target.get("id", "unknown")
+    name = target.get("name", tid)
+    policy = get_reboot_policy(target)
+    try:
+        mod = importlib.import_module(f"adapters.{adapter_type}")
+    except ModuleNotFoundError:
+        return UpgradeResult(
+            id=tid, name=name, type=adapter_type or "?",
+            mode="applied" if apply else "dry_run", status="error", reboot_policy=policy,
+            warnings=[f"No adapter found for type '{adapter_type}'."],
+        )
+    upgrade_fn = getattr(mod, "upgrade", None)
+    if not callable(upgrade_fn):
+        return UpgradeResult(
+            id=tid, name=name, type=adapter_type,
+            mode="applied" if apply else "dry_run", status="manual_required", reboot_policy=policy,
+            upgraded_summary=f"Adapter '{adapter_type}' is check-only (no automated upgrade() implemented)",
+        )
+    try:
+        return upgrade_fn(
+            target,
+            ctx,
+            apply=apply,
+            skip_backup=skip_backup,
+            approve_reboot=approve_reboot,
+            entities=entities,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return UpgradeResult(
+            id=tid, name=name, type=adapter_type,
+            mode="applied" if apply else "dry_run", status="error", reboot_policy=policy,
+            warnings=[f"Upgrade adapter crashed: {exc}"],
+        )
+
+
 def compute_maintenance_order(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     def score(t: dict[str, Any]) -> tuple[int, int, str]:
         provides = t.get("provides") or []
@@ -125,9 +166,9 @@ def compute_maintenance_order(targets: list[dict[str, Any]]) -> list[dict[str, A
         elif "dns" in provides:
             tier = 40
         elif "storage" in provides:
-            tier = 70  # Update NAS firmware after workloads/backups, near hypervisor
+            tier = 70
         else:
-            tier = 20  # Leaf services / LXCs / Home Assistant first
+            tier = 20
         has_host = 0 if t.get("hosted_on") else 1
         return (tier, has_host, str(t.get("id", "")))
 
@@ -169,7 +210,6 @@ def render_markdown(
         lines.append("### Notes & Setup Hints")
         lines.extend(notes_block)
 
-    # Dependency caveats for any target with updates or warnings
     impacted = [r for r in results if r.status in ("updates_available", "warning")]
     dep_notes: list[str] = []
     for r in impacted:
@@ -190,11 +230,52 @@ def render_markdown(
     return "\n".join(lines)
 
 
-def cmd_check(args: argparse.Namespace) -> int:
-    inv = load_inventory(Path(args.inventory))
+def render_upgrade_markdown(results: list[UpgradeResult]) -> str:
+    mode_label = "Applied" if any(r.mode == "applied" for r in results) else "Dry Run (no changes made)"
+    lines: list[str] = []
+    lines.append(f"## Homelab Upgrade Report — {mode_label}")
+    lines.append("")
+    lines.append("| Target | Status | Changes | Backup | Reboot Policy | Reboot Action | Smoke Test |")
+    lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+    for r in results:
+        badge = STATUS_BADGE.get(r.status, r.status.upper())
+        backup = r.backup_taken or "-"
+        lines.append(
+            f"| `{r.id}` ({r.name}) | **{badge}** | {r.upgraded_summary} | "
+            f"{backup} | `{r.reboot_policy}` | `{r.reboot_action}` | {r.smoke_test} |"
+        )
+
+    warnings_block = [f"- **`{r.id}`**: {w}" for r in results for w in r.warnings]
+    notes_block = [f"- **`{r.id}`**: {n}" for r in results for n in r.notes]
+
+    if warnings_block:
+        lines.append("")
+        lines.append("### Warnings")
+        lines.extend(warnings_block)
+    if notes_block:
+        lines.append("")
+        lines.append("### Details")
+        lines.extend(notes_block)
+    return "\n".join(lines)
+
+
+def _make_context(inv: dict[str, Any], env_path: Path) -> tuple[AdapterContext, list[dict[str, Any]], dict[str, dict[str, Any]]]:
     settings = inv.get("settings") or {}
     all_targets = [t for t in (inv.get("targets") or []) if t.get("enabled", True)]
     targets_by_id = {t["id"]: t for t in all_targets}
+    ctx = AdapterContext(
+        targets_by_id=targets_by_id,
+        env=load_env(env_path),
+        ssh_timeout=int(settings.get("ssh_timeout_seconds", 10)),
+        http_timeout=int(settings.get("http_timeout_seconds", 10)),
+        default_backup_storage=str(settings.get("default_backup_storage", "local")),
+    )
+    return ctx, all_targets, targets_by_id
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    inv = load_inventory(Path(args.inventory))
+    ctx, all_targets, targets_by_id = _make_context(inv, Path(args.env))
 
     selected = all_targets
     if args.target:
@@ -205,14 +286,6 @@ def cmd_check(args: argparse.Namespace) -> int:
     if not selected:
         print("No matching enabled targets in inventory.", file=sys.stderr)
         return 1
-
-    env = load_env(Path(args.env))
-    ctx = AdapterContext(
-        targets_by_id=targets_by_id,
-        env=env,
-        ssh_timeout=int(settings.get("ssh_timeout_seconds", 10)),
-        http_timeout=int(settings.get("http_timeout_seconds", 10)),
-    )
 
     results_map: dict[str, CheckResult] = {}
     max_workers = min(6, len(selected))
@@ -235,6 +308,45 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_upgrade(args: argparse.Namespace) -> int:
+    inv = load_inventory(Path(args.inventory))
+    ctx, all_targets, _ = _make_context(inv, Path(args.env))
+
+    selected = all_targets
+    if args.target:
+        selected = [t for t in selected if t["id"] in args.target]
+    if args.type:
+        selected = [t for t in selected if t.get("type") in args.type]
+
+    if not selected:
+        print("No matching enabled targets in inventory.", file=sys.stderr)
+        return 1
+
+    # Always run upgrades sequentially in dependency-safe order
+    ordered = compute_maintenance_order(selected)
+    results: list[UpgradeResult] = []
+    for t in ordered:
+        res = run_target_upgrade(
+            t,
+            ctx,
+            apply=args.apply,
+            skip_backup=args.skip_backup,
+            approve_reboot=args.approve_reboot,
+            entities=args.entity,
+        )
+        results.append(res)
+        # Halt multi-target applied rollout immediately if a target errors or blocks
+        if args.apply and res.status in ("error", "blocked"):
+            break
+
+    if args.format == "json":
+        print(json.dumps([r.to_dict() for r in results], indent=2))
+    else:
+        print(render_upgrade_markdown(results))
+
+    return 1 if any(r.status in ("error", "blocked") for r in results) else 0
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     inv = load_inventory(Path(args.inventory))
     targets = [t for t in (inv.get("targets") or []) if t.get("enabled", True)]
@@ -245,7 +357,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         provides = ", ".join(t.get("provides") or [])
         hosted = f" (hosted on `{t['hosted_on']}`)" if t.get("hosted_on") else ""
         role = f" — provides: {provides}" if provides else ""
-        print(f"{idx}. **`{t['id']}`** (`{t.get('type')}`){hosted}{role}")
+        policy = get_reboot_policy(t)
+        print(f"{idx}. **`{t['id']}`** (`{t.get('type')}`, `reboot_policy={policy}`){hosted}{role}")
     return 0
 
 
@@ -277,7 +390,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_check.set_defaults(func=cmd_check)
 
-    p_plan = sub.add_parser("plan", help="Show dependency-safe maintenance order")
+    p_upg = sub.add_parser("upgrade", help="Run deterministic policy-driven upgrades (dry-run by default)")
+    p_upg.add_argument("--target", action="append", help="Target id to upgrade (repeatable)")
+    p_upg.add_argument("--type", action="append", help="Filter by adapter type (repeatable)")
+    p_upg.add_argument("--apply", action="store_true", help="Actually execute backups/upgrades (default is dry-run)")
+    p_upg.add_argument("--approve-reboot", action="store_true", help="Authorize reboot for targets with reboot_policy='ask'")
+    p_upg.add_argument("--skip-backup", action="store_true", help="Skip pre-upgrade snapshot/config backup")
+    p_upg.add_argument("--entity", action="append", help="Home Assistant only: restrict to specific update.* entity IDs")
+    p_upg.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_upg.set_defaults(func=cmd_upgrade)
+
+    p_plan = sub.add_parser("plan", help="Show dependency-safe maintenance order and reboot policies")
     p_plan.set_defaults(func=cmd_plan)
 
     p_adapters = sub.add_parser("adapters", help="List auto-discovered device adapters")

@@ -78,10 +78,32 @@ Ask the user which targets they want to back up and update in this window.
 
 ---
 
-## Phase 3: Delegate to System-Specific Skills (Only After Approval)
+## Phase 3: Deterministic Policy-Driven Upgrade (Only After Approval)
 
-Before executing any mutation on a specific system, read and follow its
-dedicated skill runbook:
+Use `homelab.py upgrade` to execute the repeatable backup → upgrade → reboot
+detection → smoke-test pipeline deterministically. It defaults to **dry-run**
+(no changes) unless `--apply` is explicitly passed:
+
+```bash
+# 1. Always preview first (safe dry-run, shows backup & reboot_policy plan):
+python3 "$HOME/.gemini/config/plugins/homelab-maintenance/scripts/homelab.py" upgrade --target <id>
+
+# 2. Apply after explicit user approval (honors per-target reboot_policy in inventory.toml):
+python3 "$HOME/.gemini/config/plugins/homelab-maintenance/scripts/homelab.py" upgrade --target <id> --apply
+
+# 3. If reboot_policy = "ask" flags approval_required, pass --approve-reboot only after the user approves:
+python3 "$HOME/.gemini/config/plugins/homelab-maintenance/scripts/homelab.py" upgrade --target <id> --apply --approve-reboot
+```
+
+Per-target `reboot_policy` values in `inventory.toml`:
+- `ask` *(default for critical infra)*: detects reboot need and pauses for `--approve-reboot`.
+- `if_needed` *(good for leaf LXCs)*: reboots automatically only when kernel/`systemd`/`dbus`/`libc6` or `/var/run/reboot-required` flags it.
+- `always`: always reboots after applying changes.
+- `never`: never reboots automatically.
+
+Before executing any mutation on a specific system, also read its dedicated
+skill runbook for platform-specific edge cases (such as PVE old-kernel cleanup
+or QNAP firmware):
 - **Proxmox VE:** [proxmox-ve/SKILL.md](../proxmox-ve/SKILL.md)
 - **Home Assistant:** [home-assistant/SKILL.md](../home-assistant/SKILL.md)
 - **AdGuard Home:** [adguard-home/SKILL.md](../adguard-home/SKILL.md)

@@ -51,6 +51,31 @@ and safely maintaining your entire homelab from one unified dashboard.
    python3 scripts/homelab.py check --check-updates
    ```
 
+5. Preview or apply a deterministic, policy-driven upgrade (dry-run by default):
+   ```bash
+   # Preview backup plan, pending changes, and reboot_policy outcome:
+   python3 scripts/homelab.py upgrade --target adguard
+
+   # Apply backup -> upgrade -> reboot-need detection -> smoke test:
+   python3 scripts/homelab.py upgrade --target adguard --apply
+
+   # Authorize reboot when reboot_policy = "ask":
+   python3 scripts/homelab.py upgrade --target adguard --apply --approve-reboot
+   ```
+
+## Per-Target `reboot_policy`
+
+Configure `reboot_policy` per target in `inventory.toml` so critical
+infrastructure (`pve`, `adguard`, `haos`, `qnap`, `network`) never reboots
+unexpectedly while non-critical workloads can self-reboot only when needed:
+
+| Policy | Behavior |
+| :--- | :--- |
+| `ask` *(default)* | Deterministically detects reboot need (`/var/run/reboot-required`, `needrestart`, kernel/`systemd`/`dbus`/`libc6`) and pauses unless `--approve-reboot` is passed |
+| `if_needed` | Automatically reboots **only** when a reboot trigger is detected, then runs the post-reboot smoke test |
+| `always` | Reboots after any applied upgrade, then runs the smoke test |
+| `never` | Never reboots automatically; still reports whether a reboot is needed |
+
 ## Safety Model
 
 - **Read-only by default:** `homelab.py check` never upgrades, reboots, or

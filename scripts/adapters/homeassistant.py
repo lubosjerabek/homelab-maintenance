@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import AdapterContext, CheckResult, http_get_json, is_placeholder, run_ssh
+import time
+
+from .base import (
+    AdapterContext,
+    CheckResult,
+    UpgradeResult,
+    get_reboot_policy,
+    http_get_json,
+    http_post_json,
+    is_placeholder,
+    resolve_reboot_decision,
+    run_ssh,
+)
 
 
 def _check_pve_vm(target: dict[str, Any], ctx: AdapterContext) -> str | None:
@@ -177,4 +189,144 @@ def check(
         notes=notes,
         warnings=warnings,
         details={"pending_updates": pending_entities},
+    )
+
+
+def upgrade(
+    target: dict[str, Any],
+    ctx: AdapterContext,
+    *,
+    apply: bool = False,
+    skip_backup: bool = False,
+    approve_reboot: bool = False,
+    entities: list[str] | None = None,
+) -> UpgradeResult:
+    tid = target["id"]
+    name = target.get("name", tid)
+    policy = get_reboot_policy(target)
+    url = (target.get("url") or "").rstrip("/")
+    token_env = target.get("token_env", "HA_TOKEN")
+    token = ctx.env.get(token_env, "").strip()
+    insecure_tls = bool(target.get("insecure_tls", False))
+    do_backup = bool(target.get("backup_before_upgrade", True)) and not skip_backup
+
+    if is_placeholder(url) or not token:
+        return UpgradeResult(
+            id=tid, name=name, type="homeassistant", mode="dry_run" if not apply else "applied",
+            status="unconfigured", reboot_policy=policy,
+            notes=[f"Set url in inventory.toml and {token_env} in .env."],
+        )
+
+    cur = check(target, ctx, check_updates=True)
+    if cur.status in ("unreachable", "error", "stopped"):
+        return UpgradeResult(
+            id=tid, name=name, type="homeassistant", mode="dry_run" if not apply else "applied",
+            status=cur.status if cur.status == "stopped" else "error",
+            reboot_policy=policy, warnings=cur.warnings, notes=cur.notes,
+        )
+
+    pending: list[dict[str, Any]] = list(cur.details.get("pending_updates") or [])
+    if entities:
+        allowed = set(entities)
+        pending = [p for p in pending if p.get("entity_id") in allowed]
+
+    if not pending:
+        return UpgradeResult(
+            id=tid, name=name, type="homeassistant", mode="dry_run" if not apply else "applied",
+            status="up_to_date", reboot_policy=policy,
+            upgraded_summary="Up to date (0 pending update.* entities)",
+            smoke_test="Not needed",
+        )
+
+    # Order updates safely: Add-ons/integrations first, then Core, then OS (which reboots)
+    def _ha_order(item: dict[str, Any]) -> tuple[int, str]:
+        eid = str(item.get("entity_id", ""))
+        if eid == "update.home_assistant_operating_system_update":
+            return (30, eid)
+        if eid == "update.home_assistant_core_update":
+            return (20, eid)
+        return (10, eid)
+
+    pending.sort(key=_ha_order)
+    os_update_present = any(
+        p.get("entity_id") == "update.home_assistant_operating_system_update" for p in pending
+    )
+    core_update_present = any(
+        p.get("entity_id") == "update.home_assistant_core_update" for p in pending
+    )
+    reboot_reasons = []
+    if os_update_present:
+        reboot_reasons.append("Home Assistant OS update triggers VM/host reboot")
+    if core_update_present:
+        reboot_reasons.append("Home Assistant Core update restarts HA Core")
+
+    reboot_needed = os_update_present
+    decision = resolve_reboot_decision(
+        policy=policy, reboot_needed=reboot_needed, changes_applied=bool(pending), approve_reboot=approve_reboot,
+    )
+
+    summary_items = [f"{p['entity_id']} ({p['installed']}->{p['latest']})" for p in pending]
+    if not apply:
+        notes = [f"Update order: {', '.join(summary_items)}"]
+        if do_backup:
+            notes.append("Would request HA backup=true on each update.install call")
+        notes.append(f"Under reboot_policy='{policy}': {decision}")
+        return UpgradeResult(
+            id=tid, name=name, type="homeassistant", mode="dry_run", status="dry_run",
+            reboot_policy=policy, reboot_needed=reboot_needed, reboot_reasons=reboot_reasons,
+            reboot_action=f"planned:{decision}",
+            upgraded_summary=f"{len(pending)} update(s): {', '.join(summary_items[:3])}",
+            notes=notes,
+        )
+
+    # Gate OS update behind reboot_policy before installing it (since HAOS update auto-reboots)
+    notes: list[str] = []
+    warnings: list[str] = []
+    if os_update_present and decision in ("approval_required", "skipped_policy_never"):
+        pending = [p for p in pending if p.get("entity_id") != "update.home_assistant_operating_system_update"]
+        notes.append(
+            f"Deferred update.home_assistant_operating_system_update under reboot_policy='{policy}' ({decision})."
+        )
+        if not pending:
+            return UpgradeResult(
+                id=tid, name=name, type="homeassistant", mode="applied",
+                status="approval_required" if decision == "approval_required" else "ok",
+                reboot_policy=policy, reboot_needed=True, reboot_reasons=reboot_reasons,
+                reboot_action=decision, upgraded_summary="OS update deferred awaiting reboot approval",
+                notes=notes,
+            )
+
+    headers = {"Authorization": f"Bearer {token}"}
+    installed_ok: list[str] = []
+    for item in pending:
+        eid = item["entity_id"]
+        payload: dict[str, Any] = {"entity_id": eid}
+        if do_backup:
+            payload["backup"] = True
+        code, _, err = http_post_json(
+            f"{url}/api/services/update/install",
+            payload,
+            headers=headers,
+            timeout=120,
+            insecure_tls=insecure_tls,
+        )
+        if code and 200 <= code < 300:
+            installed_ok.append(eid)
+        else:
+            warnings.append(f"Failed to install {eid}: {err or code}")
+
+    # Wait briefly and verify HA API responds
+    if core_update_present or (os_update_present and decision == "reboot"):
+        time.sleep(20)
+    code, _, err = http_get_json(f"{url}/api/", headers=headers, timeout=ctx.http_timeout, insecure_tls=insecure_tls)
+    smoke = "HA API OK (HTTP 200)" if code == 200 else f"HA API check: {err or code}"
+
+    return UpgradeResult(
+        id=tid, name=name, type="homeassistant", mode="applied",
+        status="error" if warnings else ("approval_required" if os_update_present and decision == "approval_required" else "ok"),
+        reboot_policy=policy, reboot_needed=reboot_needed, reboot_reasons=reboot_reasons,
+        reboot_action="rebooted" if (os_update_present and decision == "reboot") else decision,
+        backup_taken="HA update.install backup=true" if do_backup else None,
+        upgraded_summary=f"Installed {len(installed_ok)}/{len(pending)}: {', '.join(installed_ok)}",
+        smoke_test=smoke, notes=notes, warnings=warnings,
     )
