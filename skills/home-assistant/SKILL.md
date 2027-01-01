@@ -39,14 +39,20 @@ Human-in-the-loop runbook for Home Assistant OS (HAOS).
    `latest_version`, plus `release_url` surfaced in the check notes). Review
    the release notes and known issues for each pending release, report a risk
    rating (`Low` / `Medium` / `High`), highlight breaking changes and Proxmox
-   VM caveats (note that `update.install` with `backup: true` only creates an
-   in-HA backup — recommend a Proxmox VM snapshot before HAOS OS upgrades),
-   and ask which updates the user wants to install.
-3. **Apply Approved Updates (via HA REST API `update.install` or SSH `ha` CLI):**
-   - Trigger backup first (`POST /api/services/backup/create_automatic` or
-     `vzdump <vmid>` on PVE).
-   - Call `POST /api/services/update/install` with `{"entity_id": "<entity>", "backup": true}`
-     for each approved update entity (only after explicit user approval).
+   VM caveats, and ask which updates the user wants to install.
+3. **Apply Approved Updates (via `homelab.py upgrade`):**
+   - When `hosted_on` + `vmid` are configured and `backup_before_upgrade` is
+     enabled, `homelab.py upgrade --target <id> --apply` automatically runs a
+     Proxmox `vzdump <vmid> --compress zstd --mode snapshot` on the PVE host
+     first (aborting if `vzdump` fails), then calls
+     `POST /api/services/update/install` with `{"entity_id": "<entity>", "backup": true}`
+     in safe order (Add-ons → Core → OS).
+   - For OS updates under `reboot_policy = "ask"`, pass `--approve-reboot`
+     only after explicit user approval. Because HAOS stages OS updates into
+     the inactive RAUC boot slot without always auto-rebooting, `homelab.py`
+     explicitly triggers `POST /api/services/hassio/host_reboot` when needed,
+     waits for `/api/` to drop and recover, and verifies the booted OS version
+     via `qm agent <vmid> get-osinfo` on Proxmox.
 4. **Verify Recovery:**
    Wait for `/api/` to return HTTP 200 and re-run `homelab.py check --target <id>`
    to confirm the new versions are live and no errors occurred.
