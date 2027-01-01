@@ -24,8 +24,15 @@ Always read:
 ## Strict Authorization Rules
 
 - **Allowed without extra confirmation:** Read-only health checks, version
-  inspection, disk/RAID checks, DNS/HTTP smoke tests, and package dry-runs via
-  `scripts/homelab.py check`.
+  inspection, disk/RAID checks, DNS/HTTP smoke tests, package dry-runs via
+  `scripts/homelab.py check`, and reviewing upstream release notes/known issues
+  via `search_web`.
+- **Mandatory release-notes review in reports:** Whenever pending updates are
+  found (especially when `release_url` links appear in dashboard notes or for
+  major/minor OS, hypervisor, DNS, NAS, or Home Assistant releases), review
+  the release notes and include a concise risk assessment (`Low`/`Medium`/`High`,
+  breaking changes, environment caveats, and recommendation) in the dashboard
+  report before asking for upgrade approval.
 - **Requires explicit approval in your assignment prompt:**
   - Any backup job that consumes disk or pauses services (`vzdump`, HA backup)
   - Any package, firmware, container, add-on, or OS upgrade

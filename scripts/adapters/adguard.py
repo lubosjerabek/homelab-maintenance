@@ -186,6 +186,7 @@ fi
 
     # Check upstream AdGuard Home release + OS updates
     update_parts: list[str] = []
+    pending_updates: list[dict[str, Any]] = []
     total_updates: int | None = None
     status = "ok"
 
@@ -198,10 +199,23 @@ fi
             timeout=ctx.http_timeout,
         )
         if http_code == 200 and isinstance(gh_data, dict) and gh_data.get("tag_name"):
-            latest_agh = _normalize_ver(str(gh_data["tag_name"]))
+            tag_name = str(gh_data["tag_name"])
+            latest_agh = _normalize_ver(tag_name)
+            release_url = gh_data.get("html_url") or f"https://github.com/AdguardTeam/AdGuardHome/releases/tag/{tag_name}"
             if installed_agh and _normalize_ver(installed_agh) != latest_agh:
                 total_updates += 1
                 update_parts.append(f"AGH v{installed_agh} -> v{latest_agh}")
+                notes.append(
+                    f"Pending update: AdGuard Home (v{installed_agh} -> v{latest_agh}) — release notes: {release_url}"
+                )
+                pending_updates.append(
+                    {
+                        "name": "AdGuard Home",
+                        "installed": f"v{installed_agh}",
+                        "latest": f"v{latest_agh}",
+                        "release_url": release_url,
+                    }
+                )
             elif installed_agh:
                 notes.append(f"AdGuard Home is on latest upstream v{latest_agh}")
         elif gh_err:
@@ -248,6 +262,7 @@ fi
         disk_health=disk_health,
         notes=notes,
         warnings=warnings,
+        details={"pending_updates": pending_updates} if pending_updates else {},
     )
 
 

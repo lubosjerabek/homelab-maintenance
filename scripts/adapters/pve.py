@@ -175,6 +175,7 @@ apt-get -s dist-upgrade 2>&1 || true
     available_updates: int | None = None
     update_summary = "Not checked (pass --check-updates)"
     status = "ok"
+    details: dict[str, Any] = {}
 
     if check_updates:
         apt_sim = sec.get("APT_SIM", "")
@@ -203,8 +204,16 @@ apt-get -s dist-upgrade 2>&1 || true
             elif to_remove > 0:
                 notes.append(f"Removals proposed: {', '.join(removed_pkgs[:8])}")
 
+            inst_pkgs = parse_apt_inst_packages(apt_sim)
             if re.search(r"^Inst\s+proxmox-kernel-", apt_sim, re.MULTILINE):
                 notes.append("Includes kernel update (reboot will be needed)")
+            if available_updates > 0 and any(
+                p in CRITICAL_PVE_PACKAGES or p.startswith("proxmox-kernel-")
+                for p in inst_pkgs
+            ):
+                pve_release_url = "https://pve.proxmox.com/wiki/Roadmap"
+                notes.append(f"Proxmox VE release notes: {pve_release_url}")
+                details["release_urls"] = [pve_release_url]
         else:
             warnings.append("Could not parse apt-get -s dist-upgrade output")
             status = "warning"
@@ -228,6 +237,7 @@ apt-get -s dist-upgrade 2>&1 || true
         disk_health=disk_health,
         notes=notes,
         warnings=warnings,
+        details=details,
     )
 
 

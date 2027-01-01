@@ -64,10 +64,25 @@ If `inventory.toml` does not exist yet, tell the user to copy
 
 ---
 
-## Phase 2: Review Dashboard & Propose Maintenance Plan
+## Phase 2: Review Dashboard, Release Notes & Propose Maintenance Plan
 
 Present the dashboard clearly to the user, highlighting:
 - **Actionable updates** (grouped in safe dependency order)
+- **Release-Notes Review & Risk Assessment (Mandatory When Updates Are Pending):**
+  Whenever any target has pending updates (especially when `release_url` /
+  release-notes links are surfaced in the dashboard, or for major/minor OS,
+  hypervisor, DNS, NAS firmware, or Home Assistant Core/OS/Add-on releases),
+  review the official release notes and known issues *before* proposing
+  upgrades, and include a concise assessment in the report for each pending
+  update:
+  - **Risk rating** (`Low` / `Medium` / `High`) and rationale (e.g., patch vs.
+    major `.0` release, kernel/runtime jumps, breaking changes)
+  - **Key changes & breaking changes** from the release notes (with links)
+  - **Environment-specific caveats** (e.g., Proxmox VM/LXC snapshot needed in
+    addition to in-guest backups, USB passthrough quirks, DNS outage window,
+    reboot requirements)
+  - **Recommendation** (e.g., safe to apply after snapshot/backup, or defer to
+    a `.1` point release)
 - **Warnings / health alerts** (high disk usage, degraded RAID/SMART, failed
   services, pending reboots)
 - **Unconfigured targets** (brief setup instructions only if relevant)

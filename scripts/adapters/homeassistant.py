@@ -171,8 +171,12 @@ def check(
         update_summary = f"{len(pending)} update(s): " + "; ".join(pending[:3])
         if len(pending) > 3:
             update_summary += f" (+{len(pending) - 3} more)"
-        for item in pending:
-            notes.append(f"Pending update: {item}")
+        for entry in pending_entities:
+            note = f"Pending update: {entry['name']} ({entry['installed']} -> {entry['latest']})"
+            release_url = entry.get("release_url")
+            if release_url:
+                note += f" — release notes: {release_url}"
+            notes.append(note)
     else:
         status = "warning" if warnings else "ok"
         update_summary = "Up to date"
@@ -268,6 +272,9 @@ def upgrade(
     summary_items = [f"{p['entity_id']} ({p['installed']}->{p['latest']})" for p in pending]
     if not apply:
         notes = [f"Update order: {', '.join(summary_items)}"]
+        for p in pending:
+            if p.get("release_url"):
+                notes.append(f"Release notes ({p['entity_id']}): {p['release_url']}")
         if do_backup:
             notes.append("Would request HA backup=true on each update.install call")
         notes.append(f"Under reboot_policy='{policy}': {decision}")

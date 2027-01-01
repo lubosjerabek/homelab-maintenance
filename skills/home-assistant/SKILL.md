@@ -34,10 +34,14 @@ Human-in-the-loop runbook for Home Assistant OS (HAOS).
    This queries `/api/config` and `/api/states` (`update.*` entities where
    `state == "on"`) so Core, Supervisor, HAOS, Add-ons, HACS, and device
    firmware updates all appear automatically.
-2. **Present Pending Updates & Request Approval:**
+2. **Present Pending Updates, Release-Notes Risk Assessment & Request Approval:**
    List each pending `update.*` entity (`friendly_name`: `installed_version` →
-   `latest_version`, plus `release_url` if available) and ask which ones the
-   user wants to install.
+   `latest_version`, plus `release_url` surfaced in the check notes). Review
+   the release notes and known issues for each pending release, report a risk
+   rating (`Low` / `Medium` / `High`), highlight breaking changes and Proxmox
+   VM caveats (note that `update.install` with `backup: true` only creates an
+   in-HA backup — recommend a Proxmox VM snapshot before HAOS OS upgrades),
+   and ask which updates the user wants to install.
 3. **Apply Approved Updates (via HA REST API `update.install` or SSH `ha` CLI):**
    - Trigger backup first (`POST /api/services/backup/create_automatic` or
      `vzdump <vmid>` on PVE).
